@@ -856,10 +856,23 @@ class RandomWifePlugin(Star):
     # ============================================================
 
     def _animewifex_instance(self):
-        """获取 animewifex 插件实例。未加载时返回 None。"""
+        """获取 animewifex 插件实例。未加载时返回 None。
+        AstrBot 加载的插件不一定能通过顶层 import 找到，遍历 sys.modules。"""
         try:
-            from astrbot_plugin_animewifex import main as _aw_main  # type: ignore
-            return _aw_main.get_instance()
+            import sys
+            mod = None
+            for name, m in list(sys.modules.items()):
+                if m is None:
+                    continue
+                if name.endswith("astrbot_plugin_animewifex.main") or name == "astrbot_plugin_animewifex":
+                    mod = m
+                    break
+            if mod is None:
+                return None
+            get_instance = getattr(mod, "get_instance", None)
+            if get_instance is None:
+                return None
+            return get_instance()
         except Exception:
             return None
 
