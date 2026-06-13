@@ -3,7 +3,8 @@ from ..keyword_trigger import KeywordRoute, PermissionLevel
 
 _DEFAULT_KEYWORD_ROUTES: tuple[KeywordRoute, ...] = (
     KeywordRoute(keyword="今日老婆", action="draw_wife"),
-    KeywordRoute(keyword="抽老婆", action="draw_wife"),
+    # 「抽老婆」交给 animewifex（二次元老婆 + 自动联动群友），避免两插件重复响应。
+    # wifepicker 的群友单抽走「今日老婆」。
     KeywordRoute(keyword="我的老婆", action="show_history"),
     KeywordRoute(keyword="抽取历史", action="show_history"),
     KeywordRoute(keyword="强娶", action="force_marry"),
@@ -22,6 +23,8 @@ _DEFAULT_KEYWORD_ROUTES: tuple[KeywordRoute, ...] = (
     KeywordRoute(keyword="好感度排行", action="affinity_ranking"),
     KeywordRoute(keyword="好感度", action="affinity_query"),
     KeywordRoute(keyword="恩爱排行", action="love_ranking"),
+    KeywordRoute(keyword="二次元CG", action="anime_cg"),
+    KeywordRoute(keyword="次元CG", action="anime_cg"),
     KeywordRoute(
         keyword="重置记录",
         action="reset_records",
