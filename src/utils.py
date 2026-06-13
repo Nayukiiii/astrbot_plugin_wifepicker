@@ -46,8 +46,13 @@ def save_json(path: str, data: dict, records_file: str = None, config: object = 
                 data.clear()
                 data.update(new_data)
 
-        with open(path, "w", encoding="utf-8") as f:
+        # 原子写：先写临时文件再 os.replace，避免进程崩溃/被 kill 时留下半个损坏 JSON
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
     except Exception as e:
         logger.error(f"保存数据失败: {e}")
 

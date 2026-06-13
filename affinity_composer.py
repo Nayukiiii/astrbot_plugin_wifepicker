@@ -189,6 +189,28 @@ async def _fetch_avatar(qq: str, session: aiohttp.ClientSession) -> Image.Image:
         return placeholder
 
 
+async def _fetch_source(src: str, session: aiohttp.ClientSession) -> Image.Image:
+    """通用图片源 → RGBA PIL Image。支持三种来源：
+    - http(s) URL：下载（如 animewifex 二次元老婆立绘）
+    - 本地存在的文件路径：直接打开
+    - 其它（纯数字等）：当作 QQ 号走头像 URL
+    失败统一回落到粉色占位图，避免合成整体失败。
+    """
+    try:
+        s = str(src or "")
+        if s.startswith("http://") or s.startswith("https://"):
+            async with session.get(s, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                data = await resp.read()
+            return Image.open(io.BytesIO(data)).convert("RGBA")
+        if s and Path(s).is_file():
+            return Image.open(s).convert("RGBA")
+        # 当作 QQ 号
+        return await _fetch_avatar(s, session)
+    except Exception as e:
+        logger.warning(f"图片源加载失败 src={src}: {e}，使用占位图")
+        return Image.new("RGBA", (200, 200), (200, 120, 150, 255))
+
+
 # ─────────────────────────────────────────────
 # 头像处理
 # ─────────────────────────────────────────────
@@ -295,6 +317,25 @@ class AffinityComposer:
         loop = asyncio.get_event_loop()
         result_b64, avatar_infos = await loop.run_in_executor(
             None, self._compose_sync, av_a, av_b, slots
+        )
+        return result_b64, avatar_infos
+
+    async def compose_src(
+        self,
+        src_a: str,
+        src_b: str,
+        session: aiohttp.ClientSession,
+    ) -> tuple[str, list[AvatarInfo]]:
+        """与 compose 相同，但两侧来源可为 URL / 本地路径 / QQ 号（见 _fetch_source）。
+        用于「二次元CG」：一侧二次元老婆立绘，一侧群友头像。"""
+        slots = self.get_slots()
+        img_a, img_b = await asyncio.gather(
+            _fetch_source(src_a, session),
+            _fetch_source(src_b, session),
+        )
+        loop = asyncio.get_event_loop()
+        result_b64, avatar_infos = await loop.run_in_executor(
+            None, self._compose_sync, img_a, img_b, slots
         )
         return result_b64, avatar_infos
 

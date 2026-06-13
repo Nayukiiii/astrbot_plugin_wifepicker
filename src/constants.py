@@ -22,6 +22,8 @@ _DEFAULT_KEYWORD_ROUTES: tuple[KeywordRoute, ...] = (
     KeywordRoute(keyword="好感度排行", action="affinity_ranking"),
     KeywordRoute(keyword="好感度", action="affinity_query"),
     KeywordRoute(keyword="恩爱排行", action="love_ranking"),
+    KeywordRoute(keyword="二次元CG", action="anime_cg"),
+    KeywordRoute(keyword="次元CG", action="anime_cg"),
     KeywordRoute(
         keyword="重置记录",
         action="reset_records",
