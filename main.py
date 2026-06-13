@@ -63,6 +63,22 @@ from .src.core import (
     cleanup_inactive,
 )
 
+
+def _series_of(img: str | None) -> str:
+    """从二次元老婆图片文件名拆出作品名。
+
+    文件名约定 `作品!角色_序号.ext`（与 animewifex `_wife_display_name` 同源）。
+    纯字符串解析，不依赖 animewifex 实例，供同担作品级判定的热循环安全调用。
+    取不到作品时返回 ""。
+    """
+    if not img:
+        return ""
+    name = os.path.splitext(str(img))[0].split("/")[-1]
+    name = re.sub(r"_\d+$", "", name)  # 去掉 _2 _3 等变体编号
+    if "!" in name:
+        return name.split("!", 1)[0].strip()
+    return ""
+
 class RandomWifePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -151,6 +167,7 @@ class RandomWifePlugin(Star):
             "affinity_ranking": self._cmd_affinity_ranking,
             "love_ranking": self._cmd_love_ranking,
             "today_status": self._cmd_today_status,
+            "anime_cg": self._cmd_anime_cg,
         }
         self._keyword_action_to_command_handler = {
             "draw_wife": "draw_wife",
@@ -169,11 +186,27 @@ class RandomWifePlugin(Star):
             "affinity_ranking": "好感度排行",
             "love_ranking": "恩爱排行",
             "today_status": "今日玩法",
+            "anime_cg": "二次元CG",
         }
         self._keyword_trigger_block_prefixes = ("/", "!", "！")
         global _PLUGIN_INSTANCE
         _PLUGIN_INSTANCE = self
         logger.info(f"抽老婆插件已加载。数据目录: {self.data_dir}")
+
+        # 注册到 nayuki_core registry（供 animewifex 等反向联动）
+        try:
+            from astrbot_plugin_nayuki_core.main import get_registry  # type: ignore
+            reg = get_registry()
+            reg.publish("wifepicker", {
+                "_instance": lambda: self,
+                "draw.silent_group_friend":     self.silent_draw_group_friend,
+                "force_marry.grant_bonus":      self.grant_force_marry_bonus,
+                "force_marry.add_cooldown":     self.add_force_marry_cooldown_minutes,
+                "cp.is_protected":              self.is_cp_protected,
+            })
+            logger.info("[wifepicker] 能力已注册到 nayuki_core registry")
+        except Exception as _e:
+            logger.warning(f"[wifepicker] 注册 nayuki_core 失败（不影响本插件功能）: {_e}")
 
     # ============================================================
     # 跨插件联动 API（供 animewifex 等读取）
@@ -185,6 +218,55 @@ class RandomWifePlugin(Star):
             return self._get_pure_love_partner(str(group_id), str(user_id))
         except Exception:
             return None
+
+    def _force_remaining(self, group_id: str, user_id: str) -> tuple[bool, str]:
+        """返回 (能否强娶, 次数/冷却提示)，兼容 daily / cooldown 两种 cd_mode。"""
+        cd_mode = self.config.get("force_marry_cd_mode", "daily")
+        if cd_mode == "daily":
+            limit = int(self.config.get("force_marry_daily_limit", 2))
+            used = self._get_force_daily_count(group_id, user_id)
+            left = max(0, limit - used)
+            return (left > 0, f"今日还剩 {left} 次" if left > 0 else "次数已用完")
+        # cooldown 模式：按上次强娶时间 + cd_days 判断
+        last_time = self.forced_records.get(group_id, {}).get(user_id, 0)
+        cd_days = self.config.get("force_marry_cd", 3)
+        last_dt = datetime.fromtimestamp(last_time) if last_time else datetime.fromtimestamp(0)
+        reset_dt = datetime.combine(last_dt.date(), datetime.min.time()) + timedelta(days=cd_days)
+        rem = reset_dt.timestamp() - datetime.now().timestamp()
+        if rem <= 0:
+            return (True, "现在可强娶")
+        return (False, f"冷却中，约 {int(rem // 86400)}天{int((rem % 86400) // 3600)}小时后")
+
+    def _compute_link_next_action(self, group_id: str, user_id: str, *,
+                                  wife_id: str | None = None, wife_name: str = "",
+                                  partner_id: str | None = None,
+                                  tongdan: dict | None = None) -> str:
+        """单 CTA 漏斗：按用户与今日群友老婆的关系状态，从上到下命中第一条，
+        只产出一句最该做的下一步（纯命令形式，无前缀）。"""
+        # ① 已 CP 绑定 → 终局维系
+        if partner_id:
+            return "晒同框：二次元CG ｜ 看进度：好感度"
+        if not wife_id:
+            return ""
+        name = wife_name or f"用户({wife_id})"
+        aff = int(self._get_affinity_value(group_id, user_id, str(wife_id)) or 0)
+        # ② 好感拉满 → 引到 CG 终局
+        if aff >= 100:
+            return "已认证💍 发 二次元CG 晒你俩专属同框"
+        # ③ 已有好感 → 推下一档里程碑（25/50/75/100）
+        if aff > 0:
+            nxt = next((m for m in (25, 50, 75) if aff < m), None)
+            if nxt is not None:
+                return f"好感度 {aff}%，再 强娶 @{name} 冲过 {nxt}%（有 animewifex 奖励）"
+            return f"好感度 {aff}%，再 强娶 @{name} 冲满 100% 认证恩爱"
+        # ④ 本命同担命中 → 趁热打铁带 buff
+        if tongdan and tongdan.get("shared"):
+            return f"趁热打铁：强娶 @{name}（同担好感 ×{tongdan.get('mult')}）"
+        # ⑤/⑥ 看强娶次数
+        can, hint = self._force_remaining(group_id, user_id)
+        if can:
+            return f"想要 TA：强娶 @{name}（{hint}）"
+        return f"强娶{hint}，今日玩法 看看别的"
 
     async def silent_draw_group_friend(self, event, *, group_id: str, user_id: str,
                                         nick: str, anime_wife_img: str | None = None) -> dict | None:
@@ -222,6 +304,8 @@ class RandomWifePlugin(Star):
                     "partner_id": partner_id,
                     "partner_name": partner_name,
                     "avatar_url": f"https://q4.qlogo.cn/headimg_dl?dst_uin={partner_id}&spec=640",
+                    "next_action": self._compute_link_next_action(
+                        group_id, user_id, partner_id=partner_id),
                 }
 
             # 已达每日上限：返回已抽信息
@@ -253,14 +337,17 @@ class RandomWifePlugin(Star):
                     all_td = self._scan_all_tongdan(
                         group_id, user_id, anime_wife_img, scan_candidates, members_al
                     )
+                    _wname = last.get("wife_name", f"用户({wife_id})")
                     return {
                         "wife_id": wife_id,
-                        "wife_name": last.get("wife_name", f"用户({wife_id})"),
+                        "wife_name": _wname,
                         "avatar_url": f"https://q4.qlogo.cn/headimg_dl?dst_uin={wife_id}&spec=640",
                         "remaining": 0,
                         "already_drawn": True,
                         "tongdan": tongdan,
                         "all_tongdan": all_td,
+                        "next_action": self._compute_link_next_action(
+                            group_id, user_id, wife_id=wife_id, wife_name=_wname, tongdan=tongdan),
                     }
                 return None
 
@@ -332,6 +419,8 @@ class RandomWifePlugin(Star):
                 "already_drawn": False,
                 "tongdan": tongdan,
                 "all_tongdan": all_td,
+                "next_action": self._compute_link_next_action(
+                    group_id, user_id, wife_id=wife_id, wife_name=wife_name, tongdan=tongdan),
             }
         except Exception as e:
             logger.warning(f"[联动] silent_draw_group_friend 失败: {e}")
@@ -556,6 +645,7 @@ class RandomWifePlugin(Star):
         cm = datetime.now().strftime("%Y-%m")
         if rec.get("last_reset_month", "") != cm:
             rec["value"] = 0; rec["first_100"] = False; rec["last_reset_month"] = cm
+            rec["milestones_fired"] = []  # 好感度阶梯随月重置（与 _increase_affinity_by 保持一致）
             save_json(self.affinity_file, self.affinity); return
         last_decay = rec.get("last_decay_date", "")
         if not last_decay or last_decay >= today:
@@ -581,7 +671,8 @@ class RandomWifePlugin(Star):
         """返回 (value, first_100, meta)
         meta: {fated: bool, fated_char: str|None, tongdan_mult: float|None, gain: int}
         """
-        meta: dict = {"fated": False, "fated_char": None, "tongdan_mult": None, "gain": 0}
+        meta: dict = {"fated": False, "fated_char": None, "tongdan_mult": None,
+                      "gain": 0, "milestones": []}
         base_gain = random.randint(1, 10)
 
         # 命中注定：A 的本命角色 == B 当天的二次元老婆（互相检查双向）
@@ -603,11 +694,36 @@ class RandomWifePlugin(Star):
                 gain = base_gain
                 source = "force_marry"
         meta["gain"] = gain
-        value, first_time, actual = self._increase_affinity_by(
+        value, first_time, actual, milestones = self._increase_affinity_by(
             group_id, a, b, gain, source=source
         )
         meta["actual_gain"] = actual
+        meta["milestones"] = milestones
         return value, first_time, meta
+
+    def _emit_affinity_milestones(self, event, group_id: str, uid: str,
+                                  partner: str, meta: dict) -> list[int]:
+        """把本次好感度新跨过的里程碑(25/50/75)经 nayuki 事件总线广播。
+
+        animewifex 订阅 "affinity.milestone" 后自行发放奖励并通过 umo 旁路通知，
+        wifepicker 不需要知道对面的奖励表。返回触发的等级列表，供调用方拼提示。
+        """
+        levels = list(meta.get("milestones") or [])
+        if not levels:
+            return []
+        try:
+            from astrbot_plugin_nayuki_core.main import get_registry  # type: ignore
+            reg = get_registry()
+            umo = getattr(event, "unified_msg_origin", None)
+            for lv in levels:
+                reg.publish_event(
+                    "affinity.milestone",
+                    gid=str(group_id), uid=str(uid), partner=str(partner),
+                    level=int(lv), umo=umo,
+                )
+        except Exception as e:
+            logger.warning(f"[联动] 广播 affinity.milestone 失败: {e}")
+        return levels
 
     def _check_fated_match(self, group_id: str, a: str, b: str) -> tuple[bool, str | None]:
         """命中注定：a 的本命 ∩ {b 今日二次元老婆} 不空 → 触发。双向。"""
@@ -663,6 +779,7 @@ class RandomWifePlugin(Star):
             rec["first_100_date"] = ""
             rec["last_gain"] = 0
             rec["last_gain_date"] = ""
+            rec["milestones_fired"] = []   # 好感度阶梯里程碑随月重置
             rec["last_reset_month"] = cm
         self._process_affinity_decay(group_id, a, b)
         gain = max(0, int(gain))
@@ -684,8 +801,15 @@ class RandomWifePlugin(Star):
             rec["first_100"] = True
             rec["first_100_date"] = today   # ★ 记录达成日期
             first_time = True
+        # 好感度阶梯里程碑：本月首次跨过 25/50/75 各触发一次（100% 走 first_time）
+        fired: list[int] = []
+        milestones_done = rec.setdefault("milestones_fired", [])
+        for lv in (25, 50, 75):
+            if old_value < lv <= rec["value"] and lv not in milestones_done:
+                milestones_done.append(lv)
+                fired.append(lv)
         save_json(self.affinity_file, self.affinity)
-        return rec["value"], first_time, actual_gain
+        return rec["value"], first_time, actual_gain, fired
 
     def _get_all_affinity_pairs(self, group_id: str) -> list[dict]:
         self._ensure_affinity_monthly_reset(group_id)
@@ -857,22 +981,30 @@ class RandomWifePlugin(Star):
 
     def _animewifex_instance(self):
         """获取 animewifex 插件实例。未加载时返回 None。
-        AstrBot 加载的插件不一定能通过顶层 import 找到，遍历 sys.modules。"""
+
+        新路径：通过 nayuki_core registry 拿 _instance 能力。
+        老路径：sys.modules 遍历 + module.get_instance() —— 作为兜底，避免 registry 还没就绪/插件未注册时硬挂。
+        """
+        # 新路径
+        try:
+            from astrbot_plugin_nayuki_core.main import get_registry  # type: ignore
+            inst = get_registry().call("animewifex", "_instance")
+            if inst is not None:
+                return inst
+        except Exception:
+            pass
+        # 兼容老路径
         try:
             import sys
-            mod = None
             for name, m in list(sys.modules.items()):
                 if m is None:
                     continue
                 if name.endswith("astrbot_plugin_animewifex.main") or name == "astrbot_plugin_animewifex":
-                    mod = m
-                    break
-            if mod is None:
-                return None
-            get_instance = getattr(mod, "get_instance", None)
-            if get_instance is None:
-                return None
-            return get_instance()
+                    get_instance = getattr(m, "get_instance", None)
+                    if get_instance is None:
+                        return None
+                    return get_instance()
+            return None
         except Exception:
             return None
 
@@ -913,13 +1045,26 @@ class RandomWifePlugin(Star):
             cross.append(user_wife_img)
             reasons.append("你今日老婆是 TA 的本命")
         all_hits = list({*shared, *cross})
-        if not all_hits:
-            return None
-        return {
-            "shared": all_hits,
-            "reason": " / ".join(reasons),
-            "mult": round(random.uniform(1.3, 2.0), 2),
-        }
+        if all_hits:
+            return {
+                "shared": all_hits,
+                "reason": " / ".join(reasons),
+                "mult": round(random.uniform(1.3, 2.0), 2),
+                "soft": False,
+            }
+        # 作品级软同担：精确立绘没撞，但双方今日二次元老婆出自同一作品也算
+        # （倍率低一档，避免贬值硬核同担）
+        sa = _series_of(user_wife_img)
+        sb = _series_of(friend_wife_img)
+        if sa and sa == sb:
+            return {
+                "shared": [f"作品:{sa}"],
+                "reason": f"同为《{sa}》出身",
+                "mult": round(random.uniform(1.15, 1.30), 2),
+                "soft": True,
+                "series": sa,
+            }
+        return None
 
     def _save_tongdan_cache(self, group_id: str, user_id: str, friend_id: str, info: dict) -> None:
         self._ensure_today_tongdan_cache()
@@ -1397,6 +1542,7 @@ class RandomWifePlugin(Star):
                 save_json(self.forced_file, self.forced_records)
             # 好感度增加
             new_aff, _, _meta = self._increase_affinity(group_id, user_id, target_id)
+            self._emit_affinity_milestones(event, group_id, user_id, target_id, _meta)
             # 发送恋爱邀请
             yield event.plain_result(
                 f"对方已被你锁住💕 好感度：{new_aff}%\n"
@@ -1461,6 +1607,7 @@ class RandomWifePlugin(Star):
 
         if just_locked:
             new_aff, _, _meta = self._increase_affinity(group_id, user_id, target_id)
+            self._emit_affinity_milestones(event, group_id, user_id, target_id, _meta)
             avatar_url_jl = f"https://q4.qlogo.cn/headimg_dl?dst_uin={target_id}&spec=640"
             text_jl = (
                 f" 💕 你强娶【{target_name}】触发了恋爱邀请！\n"
@@ -1508,6 +1655,11 @@ class RandomWifePlugin(Star):
                     pass
         elif meta.get("tongdan_mult"):
             aff_msg += f"\n✨ 本命同担 ×{meta['tongdan_mult']} 加成已生效"
+
+        # 好感度阶梯里程碑：广播给 animewifex 发奖励（aw 自己旁路通知）
+        _ms = self._emit_affinity_milestones(event, group_id, user_id, target_id, meta)
+        if _ms:
+            aff_msg += f"\n🎉 好感度突破 {'/'.join(str(x) for x in _ms)}%！animewifex 奖励将另行发放~"
 
         # ★ 恩爱特效文字
         love_msg = ""
@@ -2157,6 +2309,99 @@ class RandomWifePlugin(Star):
             yield event.image_result(tmp)
         except Exception as e:
             logger.error(f"/CG 发图失败: {e}")
+            yield event.plain_result("❌ 发送图片失败。")
+        finally:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+    @filter.command("二次元CG", alias={"次元CG", "破壁", "破次元壁"})
+    async def cmd_anime_cg(self, event: AstrMessageEvent):
+        async for r in self._cmd_anime_cg(event):
+            yield r
+
+    async def _cmd_anime_cg(self, event: AstrMessageEvent):
+        """二次元CG：你今日二次元老婆立绘 × 今日群友老婆头像，合成一张「破壁」CG。
+        用法：/二次元CG [模板文件名.png]（省略则用默认模板）。"""
+        import aiohttp as _aiohttp
+        if event.is_private_chat():
+            yield event.plain_result("此功能仅在群聊中可用哦~")
+            return
+        group_id = str(event.get_group_id())
+        if not is_allowed_group(group_id, self.config):
+            return
+        self._track_usage(event, "anime_cg")
+        user_id = str(event.get_sender_id())
+
+        cg_files = self._list_cg_files()
+        if not cg_files:
+            yield event.plain_result("⚠️ cg/ 目录下暂无 PNG 模板，无法合成二次元CG。")
+            return
+        cg_name = next(
+            (t for t in (event.message_str or "").split()
+             if t.lower().endswith(".png") and t in cg_files),
+            cg_files[0],
+        )
+
+        # 左：今日二次元老婆立绘（animewifex）
+        inst = self._animewifex_instance()
+        if inst is None:
+            yield event.plain_result("没装/没启用 animewifex，二次元CG 不可用。")
+            return
+        anime_url = None
+        anime_name = "二次元老婆"
+        try:
+            w = inst.get_today_wife_simple(group_id, user_id)
+            if w and w.get("img"):
+                anime_url = inst.wife_image_url(w["img"])
+                anime_name = w.get("name") or anime_name
+        except Exception:
+            pass
+        if not anime_url:
+            yield event.plain_result("你今天还没抽二次元老婆，先发「抽老婆」再来破壁吧~")
+            return
+
+        # 右：今日群友老婆头像（wifepicker 记录里最近一条）
+        wife_id = None
+        wife_name = "群友老婆"
+        for r in reversed(self._get_group_records(group_id)):
+            if r.get("user_id") == user_id:
+                wife_id = r.get("wife_id")
+                wife_name = r.get("wife_name") or wife_name
+                break
+        if not wife_id:
+            yield event.plain_result("你今天还没有群友老婆，先发「抽老婆」（会自动联动抽一个）再来~")
+            return
+        avatar_url = f"https://q4.qlogo.cn/headimg_dl?dst_uin={wife_id}&spec=640"
+
+        cg_path = os.path.join(self._cg_dir, cg_name)
+        if cg_name not in self._composers:
+            self._composers[cg_name] = AffinityComposer(cg_path)
+        composer = self._composers[cg_name]
+        try:
+            async with _aiohttp.ClientSession() as session:
+                result_b64, _ = await asyncio.wait_for(
+                    composer.compose_src(anime_url, avatar_url, session), timeout=25.0
+                )
+        except Exception as e:
+            logger.error(f"/二次元CG 合成失败: {e}")
+            yield event.plain_result("❌ 生成二次元CG 失败，请稍后再试。")
+            return
+
+        tmp = os.path.join(tempfile.gettempdir(), f"animecg_{uuid.uuid4().hex}.png")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(base64.b64decode(result_b64))
+            yield event.chain_result([
+                Comp.Plain(
+                    f"🌐💥 次元壁破裂！\n"
+                    f"二次元老婆【{anime_name}】 × 群友老婆【{wife_name}】同框~\n"
+                ),
+                Comp.Image.fromFileSystem(tmp),
+            ])
+        except Exception as e:
+            logger.error(f"/二次元CG 发图失败: {e}")
             yield event.plain_result("❌ 发送图片失败。")
         finally:
             try:
@@ -3418,6 +3663,13 @@ class RandomWifePlugin(Star):
         for task in tuple(self._withdraw_tasks):
             task.cancel()
         self._withdraw_tasks.clear()
+
+        # 撤销 nayuki registry 能力，避免全卸载后 animewifex 仍调到死实例方法
+        try:
+            from astrbot_plugin_nayuki_core.main import get_registry  # type: ignore
+            get_registry().unpublish("wifepicker")
+        except Exception as e:
+            logger.warning(f"[wifepicker] 注销 nayuki registry 失败: {e}")
 
         global _PLUGIN_INSTANCE
         _PLUGIN_INSTANCE = None
