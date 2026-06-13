@@ -1123,7 +1123,7 @@ class RandomWifePlugin(Star):
     def _cleanup_inactive(self, group_id: str):
         return cleanup_inactive(self, group_id)
 
-    @filter.command("今日老婆", alias={"抽老婆"})
+    @filter.command("今日老婆")  # 「抽老婆」交给 animewifex，避免重复响应
     async def draw_wife(self, event: AstrMessageEvent):
         async for result in self._cmd_draw_wife(event):
             yield result
@@ -1368,7 +1368,7 @@ class RandomWifePlugin(Star):
         user_id = str(event.get_sender_id())
         today = datetime.now().strftime("%Y-%m-%d")
         if self.records.get("date") != today:
-            yield event.plain_result("你今天还没有抽过老婆哦~\n先发「抽老婆」开局。")
+            yield event.plain_result("你今天还没有抽过老婆哦~\n先发「抽老婆」或「今日老婆」开局。")
             return
 
         group_recs = self.records.get("groups", {}).get(group_id, {}).get("records", [])
